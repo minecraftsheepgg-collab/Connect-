@@ -453,16 +453,7 @@ canvas#fx{pointer-events:none;z-index:50}
   </div>
 </div>
 
-<!-- Реклама за награду (Rewarded Ad) -->
-<div class="modal" id="adModal">
-  <div class="card">
-    <h2>📺 РЕКЛАМА ЗА НАГРАДУ</h2>
-    <p id="adDesc" style="font-size:14px;color:#ffeaa8;margin-top:8px">Посмотрите короткий ролик, чтобы получить награду</p>
-    <div id="adTimerBar"><div id="adTimerFill"></div></div>
-    <p id="adStatus" style="font-size:13px;color:#bfe3ff">Идёт показ… <b id="adSec">3</b> сек.</p>
-    <button class="btnPrimary" id="adCancel" style="margin-top:14px;background:rgba(255,255,255,.2);color:#fff">Отмена</button>
-  </div>
-</div>
+
 
 <script>
 'use strict';
@@ -1007,7 +998,7 @@ el('hubBtn').onclick = shuffleLetters;
 
 el('btnHint').onclick = ()=>{
   if(saveData.coins < 100){
-    showRewardedAd('Мало монет — посмотрите рекламу, чтобы открыть случайную букву!', ()=>{
+    void showRewardedAd('Мало монет — посмотрите рекламу, чтобы открыть случайную букву!', ()=>{
       const closed = [];
       state.cross.slots.forEach(sl=>sl.cells.forEach(([r,c])=>{ const k=r+','+c; if(!state.openCells.has(k)&&!closed.includes(k)) closed.push(k); }));
       if(!closed.length) return;
@@ -1064,8 +1055,9 @@ el('btnSkip').onclick = ()=>{
   loadLevel(state.level<MAX_LEVEL?state.level+1:1);
 };
 
-el('btnNext').onclick = ()=>{
+el('btnNext').onclick = async ()=>{
   el('winModal').classList.remove('on');
+  await showFullscreenAdBetweenLevels();
   loadLevel(state.level<MAX_LEVEL?state.level+1:1);
 };
 el('btnSound').onclick = ()=>{ saveData.mute = !saveData.mute; updateHUD(); persist(); };
@@ -1123,38 +1115,85 @@ el('menuReset').onclick = ()=>{
   persist(); loadLevel(1); toast('Прогресс сброшен');
 };
 
-/* Универсальный показ Rewarded-рекламы (для публикации в Пикабу Игры / рекламного SDK) */
-let _adTimer = null;
-function showRewardedAd(reasonText, onReward){
-  // Если платформа предоставляет свой SDK (например window.showRewardedVideo), вызываем его:
-  if(typeof window.showRewardedVideo === 'function'){
-    window.showRewardedVideo({
-      onReward: ()=>{ onReward && onReward(); },
-      onError: ()=>{ toast('Реклама сейчас недоступна'); }
-    });
+/* Интеграция SDK Пикабу Игры (реклама preloader / fullscreen / rewarded) */
+let pkbSdk = null;
+let lastFullscreenAdAt = 0;
+
+function setAudioPausedForAd(paused){
+  if(!AC) return;
+  if(paused && AC.state === 'running') AC.suspend().catch(()=>{});
+  if(!paused && AC.state === 'suspended') AC.resume().catch(()=>{});
+}
+
+async function initPkbSdk(){
+  const SdkGlobal = window.PkbSDK;
+  if(!SdkGlobal || typeof SdkGlobal.init !== 'function') return;
+  try{
+    pkbSdk = await SdkGlobal.init();
+    if(pkbSdk?.ads?.preloader?.isSupported && await pkbSdk.ads.preloader.canShow()){
+      setAudioPausedForAd(true);
+      try{ await pkbSdk.ads.preloader.show(); }
+      finally{ setAudioPausedForAd(false); }
+    }
+  }catch(err){
+    console.warn('PkbSDK init error:', err);
+  }
+}
+
+async function showFullscreenAdBetweenLevels(){
+  const fs = pkbSdk?.ads?.fullscreen;
+  if(!fs?.isSupported) return;
+  if(Date.now() - lastFullscreenAdAt < 120000) return;
+  const canShow = await fs.canShow();
+  if(!canShow) return;
+  state.dragging = false;
+  setAudioPausedForAd(true);
+  try{
+    const res = await fs.show();
+    if(res?.rendered) lastFullscreenAdAt = Date.now();
+  }catch(err){
+    console.warn('Fullscreen ad error:', err);
+  }finally{
+    setAudioPausedForAd(false);
+  }
+}
+
+async function showRewardedAd(reasonText, onReward){
+  const rewarded = pkbSdk?.ads?.rewarded;
+  if(!rewarded?.isSupported){
+    toast('Реклама сейчас недоступна');
     return;
   }
-  // Встроенный симулятор показа рекламы (3 сек) для локального теста / модерации
-  el('adDesc').textContent = reasonText || 'Посмотрите короткий ролик для получения награды';
-  el('adTimerFill').style.width = '0%';
-  el('adSec').textContent = '3';
-  el('adModal').classList.add('on');
-  const start = Date.now(), dur = 3000;
-  clearInterval(_adTimer);
-  _adTimer = setInterval(()=>{
-    const p = Math.min(1, (Date.now() - start) / dur);
-    el('adTimerFill').style.width = Math.round(p * 100) + '%';
-    el('adSec').textContent = Math.max(0, Math.ceil((dur - (Date.now() - start)) / 1000));
-    if(p >= 1){
-      clearInterval(_adTimer);
-      el('adModal').classList.remove('on');
-      onReward && onReward();
-    }
-  }, 80);
+  const canShow = await rewarded.canShow();
+  if(!canShow){
+    toast('Реклама сейчас недоступна');
+    return;
+  }
+  state.dragging = false;
+  setAudioPausedForAd(true);
+  let res;
+  try{
+    res = await rewarded.show();
+  }catch(err){
+    console.warn('Rewarded ad error:', err);
+    toast('Реклама сейчас недоступна');
+    return;
+  }finally{
+    setAudioPausedForAd(false);
+  }
+  if(!res?.rendered){
+    toast('Реклама сейчас недоступна');
+    return;
+  }
+  if(res.reward){
+    onReward && onReward();
+  }else{
+    toast('Просмотр не засчитан');
+  }
 }
-el('adCancel').onclick = ()=>{ clearInterval(_adTimer); el('adModal').classList.remove('on'); };
-el('btnAdHint').onclick = ()=>{
-  showRewardedAd('Посмотрите рекламу и получите +150 💰', ()=>{
+
+el('btnAdHint').onclick = async ()=>{
+  await showRewardedAd('Посмотрите рекламу и получите +150 💰', ()=>{
     saveData.coins += 150; updateHUD(); persist(); SND.ok();
     toast('📺 Награда получена: +150 💰');
   });
@@ -1222,6 +1261,7 @@ function loop(t){
 window.addEventListener('resize', ()=>{ renderBoard(); renderWheel(); });
 initClouds();
 loadLevel(saveData.level);
+initPkbSdk().then(()=>pkbSdk?.gameStarted?.());
 requestAnimationFrame(loop);
 </script>
 </body>
